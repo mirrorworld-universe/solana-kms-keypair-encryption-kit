@@ -117,7 +117,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } // ... rest of the match cases remain the same
         "decrypt-message" => {
             if args.len() != 4 {
-                eprintln!("Usage: {} decrypt-message <encrypted-message> <kms-key-id>", args[0]);
+                eprintln!(
+                    "Usage: {} decrypt-message <encrypted-message> <kms-key-id>",
+                    args[0]
+                );
                 std::process::exit(1);
             }
             let encrypted_key = &args[2];
@@ -137,7 +140,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let message = &args[2];
             let kms_key_id = args.get(3);
             let base64_message = STANDARD.encode(message.as_bytes());
-            let encrypted = encrypt_and_store_in_kms(&base64_message, kms_key_id.map(|s| s.as_str())).await?;
+            let encrypted =
+                encrypt_and_store_in_kms(&base64_message, kms_key_id.map(|s| s.as_str())).await?;
             println!("Encrypted message: {}", encrypted);
         }
         _ => {
