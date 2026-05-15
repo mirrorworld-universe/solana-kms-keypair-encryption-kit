@@ -1,70 +1,189 @@
-# KMS Encryption Kit
+# kek — KMS Encryption Kit
 
-Command-line utility to encrypt Solana keypairs using AWS KMS.
+`kek` is a single-binary CLI for encrypting and decrypting Solana keypairs and arbitrary messages with AWS KMS. It supports two payload schemes so downstream consumers can decrypt straight into the keypair format they expect (raw bytes or a base58 string).
 
-## Features
+## Install
 
-- Encode Solana keypair JSON to base64
-- Encrypt/decrypt using AWS KMS
-- Public key verification
-- Support for existing or new KMS keys
-
-## Setup
+### One-liner (mirrorworld-universe org members)
 
 ```bash
-cargo build --release
-export AWS_ACCESS_KEY_ID=your_access_key
-export AWS_SECRET_ACCESS_KEY=your_secret_key
-export AWS_REGION=us-west-2  # Default region
+curl -fsSL https://raw.githubusercontent.com/mirrorworld-universe/solana-key-encoder/main/install.sh | bash
+# or pin a release:
+KEK_REF=v0.2.0 bash install.sh
 ```
 
-## Usage
+The script clones the private repo through `gh` (so GitHub enforces org membership) and runs `cargo install --path .`. The binary lands at `~/.cargo/bin/kek`.
 
-### Encrypt keypair:
+Prerequisites: [`rustup`](https://rustup.rs) (for `cargo`) and [`gh`](https://cli.github.com) authenticated as an org member (`gh auth login`).
+
+### Build from source
 
 ```bash
-./kms-encryption-kit <PATH_TO_KEYPAIR_JSON_FILE> <PUBLIC_KEY> [KMS_KEY_ID]
+git clone git@github.com:mirrorworld-universe/solana-key-encoder.git
+cd solana-key-encoder
+cargo install --path .       # installs `kek` into ~/.cargo/bin
+# or, without installing:
+cargo build --release        # binary at target/release/kek
 ```
 
-### Decrypt encrypted key:
+Make sure `~/.cargo/bin` is on your `PATH`. Verify with:
 
 ```bash
-./kms-encryption-kit decrypt <ENCRYPTED_BASE_64_KEY> <KMS_KEY_ID>
+kek --version
 ```
 
-### Encrypt message:
+## AWS credentials
+
+`kek` uses the standard AWS SDK credential chain. Set whichever is most convenient:
 
 ```bash
-./kms-encryption-kit encrypt-message <MESSAGE> [KMS_KEY_ID]
+export AWS_ACCESS_KEY_ID=…
+export AWS_SECRET_ACCESS_KEY=…
+export AWS_REGION=us-west-2   # optional; defaults to us-west-2
+# or use ~/.aws/credentials, SSO, an EC2/ECS role, etc.
 ```
 
-### Decrypt encrypted message:
+Required IAM permissions: `kms:Encrypt`, `kms:Decrypt`, and `kms:CreateKey` if you ever omit `--kms-key-id`.
+
+## Why two schemes?
+
+Both schemes wrap the payload in base64 before handing it to KMS. The difference is what that base64 layer wraps — pick the one whose decoded plaintext matches what your downstream consumer expects:
+
+| Scheme    | Encrypt pipeline                            | Decrypted plaintext (after `base64.decode`) |
+| --------- | ------------------------------------------- | ------------------------------------------- |
+| `bytes`   | `keypair_bytes → base64 → KMS encrypt`      | Raw 64-byte `Uint8Array` (Solana CLI form)  |
+| `base58`  | `base58_string → base64 → KMS encrypt`      | Base58 private key string (Phantom form)    |
+
+Consumers that decode the KMS plaintext as `Uint8Array.from(...)` need the `bytes` scheme. Consumers that decode it into a string and pass it to `Keypair.fromBase58String()` need the `base58` scheme.
+
+## Flow
+
+```mermaid
+flowchart LR
+    K["id.json<br/>(64-byte array)"]
+
+    subgraph bytes_scheme["bytes scheme"]
+        direction LR
+        Bb["UInt8Array<br/>(64 bytes)"] -->|"STANDARD.encode"| Bc["base64 string"]
+    end
+
+    subgraph base58_scheme["base58 scheme"]
+        direction LR
+        Sa["UInt8Array<br/>(64 bytes)"] -->|"bs58.encode"| Sb["base58 string"]
+        Sb -->|"STANDARD.encode"| Sc["base64 string"]
+    end
+
+    K --> Bb
+    K --> Sa
+
+    Bc --> KMS[("AWS KMS<br/>Encrypt")]
+    Sc --> KMS
+
+    KMS --> CT["ciphertext blob<br/>(base64-encoded for transport)"]
+
+    CT -.->|"decrypt: KMS → base64 → bytes"| Bb
+    CT -.->|"decrypt: KMS → base64 → base58 → bytes"| Sa
+```
+
+Solid arrows = encryption. Dashed arrows = the matching decryption path consumers must run.
+
+## Commands
+
+Run `kek --help` for the full reference. Summary:
+
+| Command                       | Purpose                                                  |
+| ----------------------------- | -------------------------------------------------------- |
+| `encrypt-keypair`             | Encrypt a Solana `id.json` as raw bytes (`UInt8Array`)   |
+| `encrypt-keypair-base58`      | Encrypt a Solana `id.json` as a base58 private key       |
+| `decrypt-keypair`             | Decrypt a `bytes`-scheme ciphertext (alias: `decrypt`)   |
+| `decrypt-keypair-base58`      | Decrypt a `base58`-scheme ciphertext                     |
+| `encrypt-message`             | Encrypt an arbitrary UTF-8 string                        |
+| `decrypt-message`             | Decrypt an `encrypt-message` ciphertext                  |
+| `serialize-base58`            | Print an `id.json` as a base58 private key (no KMS)      |
+
+Every encrypt subcommand accepts `--kms-key-id <ID>`. If omitted, a fresh symmetric KMS key is created and its ID is printed to stderr.
+
+## Examples
+
+### `bytes` scheme (Solana CLI / `Keypair.fromSecretKey(Uint8Array)` consumers)
 
 ```bash
-./kms-encryption-kit decrypt-message <ENCRYPTED_BASE_64_MESSAGE> <KMS_KEY_ID>
+kek encrypt-keypair ./id.json <PUBKEY> --kms-key-id <KMS_KEY_ID>
+kek decrypt-keypair <CIPHERTEXT> <KMS_KEY_ID>
 ```
 
-### Example:
+Downstream decryption in TypeScript:
+
+```ts
+import { KMSClient, DecryptCommand } from "@aws-sdk/client-kms";
+import { Keypair } from "@solana/web3.js";
+
+const { Plaintext } = await new KMSClient({}).send(
+  new DecryptCommand({
+    CiphertextBlob: Buffer.from(ciphertext, "base64"),
+    KeyId: kmsKeyId,
+  }),
+);
+const base64 = Buffer.from(Plaintext!).toString("utf8");
+const bytes = Buffer.from(base64, "base64");
+const keypair = Keypair.fromSecretKey(new Uint8Array(bytes));
+```
+
+### `base58` scheme (Phantom / `Keypair.fromBase58String` consumers)
 
 ```bash
-# Encrypt
-./kms-encryption-kit path/to/my-keypair.json MyKeypairPublicKey1111111111111 some-secure-kms-key-id
-
-# Decrypt
-./kms-encryption-kit decrypt <ENCRYPTED_BASE_64_KEY> some-secure-kms-key-id
-
-# Encrypt message
-./kms-encryption-kit encrypt-message <message> <kms-id>
-
-# Decrypt message
-./kms-encryption-kit decrypt-message <encrypted message> <kms-id>
+kek encrypt-keypair-base58 ./id.json <PUBKEY> --kms-key-id <KMS_KEY_ID>
+kek decrypt-keypair-base58 <CIPHERTEXT> <KMS_KEY_ID>
 ```
 
-## Dependencies
+Downstream decryption in TypeScript:
 
-See [`Cargo.toml`](./Cargo.toml) for complete list
+```ts
+import { KMSClient, DecryptCommand } from "@aws-sdk/client-kms";
+import { Keypair } from "@solana/web3.js";
+import bs58 from "bs58";
 
-## AWS Requirements
+const { Plaintext } = await new KMSClient({}).send(
+  new DecryptCommand({
+    CiphertextBlob: Buffer.from(ciphertext, "base64"),
+    KeyId: kmsKeyId,
+  }),
+);
+const base64 = Buffer.from(Plaintext!).toString("utf8");
+const base58 = Buffer.from(base64, "base64").toString("utf8");
+const keypair = Keypair.fromSecretKey(bs58.decode(base58));
+```
 
-- KMS permissions for key creation/encryption/decryption
-- Valid AWS credentials
+### Arbitrary message
+
+```bash
+kek encrypt-message "hello" --kms-key-id <KMS_KEY_ID>
+kek decrypt-message <CIPHERTEXT> <KMS_KEY_ID>
+```
+
+### Convert `id.json` to base58 (no KMS)
+
+```bash
+kek serialize-base58 ./id.json
+```
+
+## Testing
+
+```bash
+cargo test                                              # offline tests, no AWS calls
+KMS_TEST_KEY_ID=<your-key-id> cargo test -- --ignored   # live KMS round-trip
+```
+
+The `--ignored` test exercises the full encrypt + decrypt path against a real KMS key. The key ID must come from `KMS_TEST_KEY_ID` — never hard-code it.
+
+## Releases
+
+Releases follow [Semantic Versioning](https://semver.org/). See the [Releases page](https://github.com/mirrorworld-universe/solana-key-encoder/releases) for changelogs. Pin a specific release in `install.sh` with `KEK_REF=v0.2.0`.
+
+## Security notes
+
+- **Decrypt output goes to stdout.** The decrypted base58 secret is printed plainly so you can verify the result. Redirect to a file or pipe into another process when handling production keys; mind shell history and terminal scrollback.
+- **Never commit keypair material.** The bundled `.gitignore` blocks `*.keypair.json`, `id.json`, `keypair*.json`, `*.secret`, `*.log`, and `.env*`. Add patterns if your repo introduces new filenames.
+- **Use a least-privilege IAM role.** The binary only needs `kms:Encrypt`, `kms:Decrypt`, and (optionally, for the auto-create path) `kms:CreateKey`. Scope to specific key ARNs in production.
+- **Prefer existing KMS keys.** Running an encrypt command without `--kms-key-id` creates a new symmetric KMS key with no rotation policy or alias attached. Use it for experimentation only; supply `--kms-key-id` in production.
+- **Memory is not zeroized.** Secret bytes live in process memory until the CLI exits. The tool is single-shot, so the window is short — but do not embed this code in a long-lived process without adding a zeroize layer.
