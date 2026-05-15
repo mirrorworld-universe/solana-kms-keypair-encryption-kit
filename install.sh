@@ -1,43 +1,37 @@
 #!/usr/bin/env bash
-# Install kek (KMS Encryption Kit) from the mirrorworld-universe/solana-key-encoder
-# private repo. Requires:
+# Install kek (KMS Encryption Kit) from
+# mirrorworld-universe/solana-kms-keypair-encryption-kit.
+#
+# Requires:
 #   - cargo  (https://rustup.rs)
-#   - gh     (https://cli.github.com) authenticated as a member of the
-#            mirrorworld-universe org. Repo access is enforced by GitHub.
+#
+# If the repository is private, you must also have a GitHub credential
+# helper (gh, an SSH key, or a git credential helper) configured for a
+# mirrorworld-universe org member. Cargo will reuse whatever git auth is
+# already configured for the current shell.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/mirrorworld-universe/solana-key-encoder/main/install.sh | bash
-#   # or, with a pinned tag:
+#   curl -fsSL https://raw.githubusercontent.com/mirrorworld-universe/solana-kms-keypair-encryption-kit/main/install.sh | bash
+#   # pin to a release:
 #   KEK_REF=v0.2.0 bash install.sh
 
 set -euo pipefail
 
-REPO="mirrorworld-universe/solana-key-encoder"
+REPO_URL="https://github.com/mirrorworld-universe/solana-kms-keypair-encryption-kit.git"
 REF="${KEK_REF:-main}"
 
-need() {
-  command -v "$1" >/dev/null 2>&1 || {
-    echo "error: \`$1\` is required but not installed." >&2
-    exit 1
-  }
-}
-
-need cargo
-need gh
-
-if ! gh auth status >/dev/null 2>&1; then
-  echo "error: gh is not authenticated. Run \`gh auth login\` first." >&2
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "error: \`cargo\` is required. Install Rust from https://rustup.rs" >&2
   exit 1
 fi
 
-workdir="$(mktemp -d)"
-trap 'rm -rf "$workdir"' EXIT
+echo "→ Installing kek from $REPO_URL @ $REF..."
 
-echo "→ Cloning $REPO@$REF into a temp dir..."
-gh repo clone "$REPO" "$workdir/src" -- --depth=1 --branch "$REF"
-
-echo "→ Installing kek to \$CARGO_HOME/bin (default: ~/.cargo/bin)..."
-cargo install --path "$workdir/src" --locked --force
+if [[ "$REF" =~ ^v[0-9] ]]; then
+  cargo install --git "$REPO_URL" --tag "$REF" --locked --force
+else
+  cargo install --git "$REPO_URL" --branch "$REF" --locked --force
+fi
 
 cat <<EOF
 

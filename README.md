@@ -4,23 +4,23 @@
 
 ## Install
 
-### One-liner (mirrorworld-universe org members)
+### One-liner
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mirrorworld-universe/solana-key-encoder/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mirrorworld-universe/solana-kms-keypair-encryption-kit/main/install.sh | bash
 # or pin a release:
-KEK_REF=v0.2.0 bash install.sh
+curl -fsSL https://raw.githubusercontent.com/mirrorworld-universe/solana-kms-keypair-encryption-kit/main/install.sh | KEK_REF=v0.2.0 bash
 ```
 
-The script clones the private repo through `gh` (so GitHub enforces org membership) and runs `cargo install --path .`. The binary lands at `~/.cargo/bin/kek`.
+The script delegates to `cargo install --git`, which lands the binary at `~/.cargo/bin/kek`. If the repository is private, configure your git credentials (SSH key, `gh`, or a credential helper) as a `mirrorworld-universe` org member before running — GitHub enforces access at the repo level.
 
-Prerequisites: [`rustup`](https://rustup.rs) (for `cargo`) and [`gh`](https://cli.github.com) authenticated as an org member (`gh auth login`).
+Prerequisites: [`rustup`](https://rustup.rs) (for `cargo`).
 
 ### Build from source
 
 ```bash
-git clone git@github.com:mirrorworld-universe/solana-key-encoder.git
-cd solana-key-encoder
+git clone git@github.com:mirrorworld-universe/solana-kms-keypair-encryption-kit.git
+cd solana-kms-keypair-encryption-kit
 cargo install --path .       # installs `kek` into ~/.cargo/bin
 # or, without installing:
 cargo build --release        # binary at target/release/kek
@@ -178,7 +178,7 @@ The `--ignored` test exercises the full encrypt + decrypt path against a real KM
 
 ## Releases
 
-Releases follow [Semantic Versioning](https://semver.org/). See the [Releases page](https://github.com/mirrorworld-universe/solana-key-encoder/releases) for changelogs. Pin a specific release in `install.sh` with `KEK_REF=v0.2.0`.
+Releases follow [Semantic Versioning](https://semver.org/). See the [Releases page](https://github.com/mirrorworld-universe/solana-kms-keypair-encryption-kit/releases) for changelogs. Pin a specific release in `install.sh` with `KEK_REF=v0.2.0`.
 
 ## Security notes
 
