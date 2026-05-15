@@ -1,182 +1,243 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
+use clap::{Parser, Subcommand};
 use kms::{decrypt_with_kms, encrypt_and_store_in_kms};
 use serde_json::Value;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signer::keypair::Keypair;
 use solana_sdk::signer::Signer;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 mod kms;
 
-fn read_keypair_from_json<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    // Read the JSON file
-    let mut file = File::open(path)?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
+/// Encrypt and decrypt Solana keypairs and arbitrary messages with AWS KMS.
+///
+/// Two encryption schemes are supported. Both wrap the payload in base64
+/// before handing it to KMS — pick the one whose decoded plaintext matches
+/// what your downstream consumer expects:
+///
+///   • bytes    keypair_bytes -> base64 -> KMS encrypt      (UInt8Array)
+///   • base58   base58_string -> base64 -> KMS encrypt      (Phantom-style)
+#[derive(Parser, Debug)]
+#[command(name = "kek", about, long_about, version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
 
-    // Parse JSON and extract bytes
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Encrypt a Solana keypair JSON as raw bytes (UInt8Array → base64 → KMS).
+    EncryptKeypair {
+        /// Path to the Solana id.json file (array of 64 bytes, or 32-byte secret).
+        path: PathBuf,
+        /// Expected public key. Encryption aborts if the keypair derives a different pubkey.
+        pubkey: String,
+        /// Existing KMS key ID. If omitted, a new symmetric key is created.
+        #[arg(long)]
+        kms_key_id: Option<String>,
+    },
+
+    /// Encrypt a Solana keypair JSON as a base58 string (base58 → base64 → KMS).
+    ///
+    /// Use this when downstream consumers expect a Phantom-style base58 private
+    /// key after decryption (the format returned by `Keypair::to_base58_string`).
+    EncryptKeypairBase58 {
+        /// Path to the Solana id.json file.
+        path: PathBuf,
+        /// Expected public key. Encryption aborts if the keypair derives a different pubkey.
+        pubkey: String,
+        /// Existing KMS key ID. If omitted, a new symmetric key is created.
+        #[arg(long)]
+        kms_key_id: Option<String>,
+    },
+
+    /// Decrypt a ciphertext produced by `encrypt-keypair`.
+    #[command(visible_alias = "decrypt")]
+    DecryptKeypair {
+        /// Base64-encoded KMS ciphertext.
+        encrypted: String,
+        /// KMS key ID used to encrypt.
+        kms_key_id: String,
+    },
+
+    /// Decrypt a ciphertext produced by `encrypt-keypair-base58`.
+    DecryptKeypairBase58 {
+        /// Base64-encoded KMS ciphertext.
+        encrypted: String,
+        /// KMS key ID used to encrypt.
+        kms_key_id: String,
+    },
+
+    /// Encrypt an arbitrary UTF-8 string (message → base64 → KMS).
+    EncryptMessage {
+        /// Plaintext message to encrypt.
+        message: String,
+        /// Existing KMS key ID. If omitted, a new symmetric key is created.
+        #[arg(long)]
+        kms_key_id: Option<String>,
+    },
+
+    /// Decrypt a ciphertext produced by `encrypt-message`.
+    DecryptMessage {
+        /// Base64-encoded KMS ciphertext.
+        encrypted: String,
+        /// KMS key ID used to encrypt.
+        kms_key_id: String,
+    },
+
+    /// Print a Solana keypair JSON file as a base58 private key string.
+    ///
+    /// Equivalent to `bs58.encode(Uint8Array.from(JSON.parse(file)))` — useful
+    /// for wallet imports that expect the Phantom-style format.
+    SerializeBase58 {
+        /// Path to the Solana id.json file.
+        path: PathBuf,
+    },
+}
+
+fn read_keypair_bytes<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let contents = fs::read_to_string(path)?;
     let json: Value = serde_json::from_str(&contents)?;
 
-    // Handle both array format and object format
-    let bytes = if json.is_array() {
-        // Direct array of numbers
-        json.as_array()
-            .ok_or("Invalid JSON format")?
+    if let Some(array) = json.as_array() {
+        return array
             .iter()
-            .map(|v| v.as_u64().ok_or("Invalid number in array"))
-            .collect::<Result<Vec<u64>, _>>()?
-            .iter()
-            .map(|&v| v as u8)
-            .collect()
-    } else {
-        // Check if it's in the [0, 0, 0, ...] string format
-        match json.get("private_key") {
-            Some(pk) => {
-                // Remove brackets and split by commas
-                let pk_str = pk.as_str().ok_or("Invalid private key format")?;
-                let cleaned = pk_str
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .split(',')
-                    .map(|s| s.trim().parse::<u8>())
-                    .collect::<Result<Vec<u8>, _>>()?;
-                cleaned
-            }
-            None => return Err("Could not find private key in JSON".into()),
-        }
-    };
-
-    Ok(bytes)
-}
-fn encode_key_to_base64(key: &[u8]) -> String {
-    STANDARD.encode(key)
-}
-
-fn verify_and_encode_key(
-    private_key_bytes: &[u8],
-    expected_pubkey: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    // Create keypair from private key bytes
-    let keypair = if private_key_bytes.len() == 32 {
-        // If we only have the secret key, extend it to full keypair
-        let secret = ed25519_dalek::SecretKey::try_from(private_key_bytes)?;
-        let public = ed25519_dalek::SigningKey::from_bytes(&secret);
-        let mut full_keypair = Vec::with_capacity(64);
-        full_keypair.extend_from_slice(private_key_bytes);
-        full_keypair.extend_from_slice(public.as_bytes());
-        Keypair::from_bytes(&full_keypair)?
-    } else {
-        Keypair::from_bytes(private_key_bytes)?
-    };
-
-    let derived_pubkey = keypair.pubkey();
-    let expected_pubkey = Pubkey::from_str(expected_pubkey)?;
-
-    if derived_pubkey != expected_pubkey {
-        return Err("Derived public key does not match expected public key".into());
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| "keypair JSON contains a non-u8 value".into())
+            })
+            .collect();
     }
 
-    // Return just the private key portion encoded in base64
-    Ok(encode_key_to_base64(&keypair.to_bytes()))
+    if let Some(pk) = json.get("private_key").and_then(Value::as_str) {
+        return pk
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().parse::<u8>().map_err(Into::into))
+            .collect();
+    }
+
+    Err("keypair JSON must be an array of bytes or an object with `private_key`".into())
+}
+
+fn load_verified_keypair(
+    path: &Path,
+    expected_pubkey: &str,
+) -> Result<Keypair, Box<dyn std::error::Error>> {
+    let bytes = read_keypair_bytes(path)?;
+
+    let keypair = if bytes.len() == 32 {
+        let secret = ed25519_dalek::SecretKey::try_from(bytes.as_slice())?;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&secret);
+        let mut full = Vec::with_capacity(64);
+        full.extend_from_slice(&bytes);
+        full.extend_from_slice(signing.verifying_key().as_bytes());
+        Keypair::from_bytes(&full)?
+    } else {
+        Keypair::from_bytes(&bytes)?
+    };
+
+    let expected = Pubkey::from_str(expected_pubkey)?;
+    if keypair.pubkey() != expected {
+        return Err(format!(
+            "derived pubkey {} does not match expected pubkey {}",
+            keypair.pubkey(),
+            expected
+        )
+        .into());
+    }
+
+    Ok(keypair)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    let cli = Cli::parse();
 
-    let usage = format!(
-        "Usage:\n\
-        {} <path-to-private-key> <expected-public-key> [kms-key-id]\n\
-        {} --decode\n\
-        {} decrypt <encrypted-key> <kms-key-id>",
-        args[0], args[0], args[0]
-    );
-
-    if args.len() < 2 {
-        eprintln!("{}", usage);
-        std::process::exit(1);
-    }
-
-    match args[1].as_str() {
-        "decrypt" => {
-            if args.len() != 4 {
-                eprintln!("Usage: {} decrypt <encrypted-key> <kms-key-id>", args[0]);
-                std::process::exit(1);
-            }
-            let encrypted_key = &args[2];
-            let key_id = &args[3];
-            let decrypted_bytes = decrypt_with_kms(encrypted_key, key_id).await?;
-            let base64_key = String::from_utf8(decrypted_bytes)?;
-            let keypair_bytes = STANDARD.decode(base64_key)?;
-            let keypair = Keypair::from_bytes(&keypair_bytes)?;
-            println!("Decrypted public key: {}", keypair.pubkey());
-            println!("Decrypted secret key: {:?}", keypair.to_base58_string());
-        } // ... rest of the match cases remain the same
-        "decrypt-message" => {
-            if args.len() != 4 {
-                eprintln!("Usage: {} decrypt-message <encrypted-message> <kms-key-id>", args[0]);
-                std::process::exit(1);
-            }
-            let encrypted_key = &args[2];
-            let key_id = &args[3];
-            let decrypted_bytes = decrypt_with_kms(encrypted_key, key_id).await?;
-            let base64_message = String::from_utf8(decrypted_bytes)?;
-            let message_bytes = STANDARD.decode(base64_message)?;
-            let message = String::from_utf8(message_bytes)?;
-            println!("Decrypted message: {:?}", message);
+    match cli.command {
+        Commands::EncryptKeypair {
+            path,
+            pubkey,
+            kms_key_id,
+        } => {
+            let keypair = load_verified_keypair(&path, &pubkey)?;
+            let base64_payload = STANDARD.encode(keypair.to_bytes());
+            let encrypted =
+                encrypt_and_store_in_kms(&base64_payload, kms_key_id.as_deref()).await?;
+            println!("Scheme:        bytes (UInt8Array → base64 → KMS)");
+            println!("Public key:    {}", keypair.pubkey());
+            println!("Encrypted key: {encrypted}");
         }
-        "encrypt-message" => {
-            if args.len() != 4 {
-                eprintln!("Usage: {} encrypt-message <message> <kms-key-id>", args[0]);
-                std::process::exit(1);
-            }
 
-            let message = &args[2];
-            let kms_key_id = args.get(3);
-            let base64_message = STANDARD.encode(message.as_bytes());
-            let encrypted = encrypt_and_store_in_kms(&base64_message, kms_key_id.map(|s| s.as_str())).await?;
-            println!("Encrypted message: {}", encrypted);
+        Commands::EncryptKeypairBase58 {
+            path,
+            pubkey,
+            kms_key_id,
+        } => {
+            let keypair = load_verified_keypair(&path, &pubkey)?;
+            let base58_payload = keypair.to_base58_string();
+            let base64_payload = STANDARD.encode(base58_payload.as_bytes());
+            let encrypted =
+                encrypt_and_store_in_kms(&base64_payload, kms_key_id.as_deref()).await?;
+            println!("Scheme:        base58 (base58 → base64 → KMS)");
+            println!("Public key:    {}", keypair.pubkey());
+            println!("Encrypted key: {encrypted}");
         }
-        _ => {
-            let usage = format!(
-                "Usage: {} <path-to-private-key> <expected-public-key> [kms-key-id]",
-                args[0]
-            );
 
-            if args.len() < 3 || args.len() > 4 {
-                eprintln!("{}", usage);
-                std::process::exit(1);
-            }
+        Commands::DecryptKeypair {
+            encrypted,
+            kms_key_id,
+        } => {
+            let plaintext = decrypt_with_kms(&encrypted, &kms_key_id).await?;
+            let base64 = String::from_utf8(plaintext)?;
+            let bytes = STANDARD.decode(base64)?;
+            let keypair = Keypair::from_bytes(&bytes)?;
+            println!("Scheme:          bytes (KMS → base64 → UInt8Array)");
+            println!("Public key:      {}", keypair.pubkey());
+            println!("Secret (base58): {}", keypair.to_base58_string());
+        }
 
-            let key_path = &args[1];
-            let expected_pubkey = &args[2];
-            let kms_key_id = args.get(3);
+        Commands::DecryptKeypairBase58 {
+            encrypted,
+            kms_key_id,
+        } => {
+            let plaintext = decrypt_with_kms(&encrypted, &kms_key_id).await?;
+            let base64 = String::from_utf8(plaintext)?;
+            let base58 = String::from_utf8(STANDARD.decode(base64)?)?;
+            let keypair = Keypair::from_base58_string(&base58);
+            println!("Scheme:          base58 (KMS → base64 → base58)");
+            println!("Public key:      {}", keypair.pubkey());
+            println!("Secret (base58): {base58}");
+        }
 
-            match read_keypair_from_json(key_path) {
-                Ok(private_key) => match verify_and_encode_key(&private_key, expected_pubkey) {
-                    Ok(encoded) => {
-                        println!("Public key verified successfully!");
-                        let encrypted =
-                            encrypt_and_store_in_kms(&encoded, kms_key_id.map(|s| s.as_str()))
-                                .await?;
-                        println!("Encrypted key: {}", encrypted);
-                        if kms_key_id.is_none() {
-                            println!("New KMS key created");
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Error verifying key: {}", e);
-                        std::process::exit(1);
-                    }
-                },
-                Err(e) => {
-                    eprintln!("Error reading private key file: {}", e);
-                    std::process::exit(1);
-                }
-            }
+        Commands::EncryptMessage {
+            message,
+            kms_key_id,
+        } => {
+            let base64_payload = STANDARD.encode(message.as_bytes());
+            let encrypted =
+                encrypt_and_store_in_kms(&base64_payload, kms_key_id.as_deref()).await?;
+            println!("Encrypted message: {encrypted}");
+        }
+
+        Commands::DecryptMessage {
+            encrypted,
+            kms_key_id,
+        } => {
+            let plaintext = decrypt_with_kms(&encrypted, &kms_key_id).await?;
+            let base64 = String::from_utf8(plaintext)?;
+            let message = String::from_utf8(STANDARD.decode(base64)?)?;
+            println!("Decrypted message: {message}");
+        }
+
+        Commands::SerializeBase58 { path } => {
+            let bytes = read_keypair_bytes(&path)?;
+            let keypair = Keypair::from_bytes(&bytes)?;
+            println!("{}", keypair.to_base58_string());
         }
     }
 
@@ -189,58 +250,87 @@ mod tests {
     use std::fs::write;
     use tempfile::NamedTempFile;
 
-    #[test]
-    fn test_verify_and_encode_key() -> Result<(), Box<dyn std::error::Error>> {
-        // Create a known keypair for testing
-        let keypair = Keypair::new();
-        let pubkey = keypair.pubkey().to_string();
-
-        // Create JSON file with keypair
-        let json = serde_json::to_string(&keypair.to_bytes().to_vec())?;
-
-        let temp_file = NamedTempFile::new()?;
-        write(temp_file.path(), json)?;
-
-        // Read and verify the key
-        let read_key = read_keypair_from_json(temp_file.path())?;
-        let encoded = verify_and_encode_key(&read_key, &pubkey)?;
-
-        assert!(!encoded.is_empty());
-        Ok(())
+    fn write_keypair_json(keypair: &Keypair) -> NamedTempFile {
+        let file = NamedTempFile::new().expect("tempfile");
+        let json = serde_json::to_string(&keypair.to_bytes().to_vec()).expect("serialize");
+        write(file.path(), json).expect("write");
+        file
     }
 
-    #[tokio::test]
-    async fn test_verify_and_encode_decode_key() -> Result<(), Box<dyn std::error::Error>> {
-        // Create a known keypair for testing
+    #[test]
+    fn read_keypair_bytes_parses_array_format() {
         let keypair = Keypair::new();
-        let pubkey = keypair.pubkey().to_string();
-        println!("origin pubkey: {}", pubkey.to_string());
-        println!("origin private pubkey: {}", keypair.to_base58_string());
-        // Create JSON file with keypair
-        let json = serde_json::to_string(&keypair.to_bytes().to_vec())?;
+        let file = write_keypair_json(&keypair);
+        let bytes = read_keypair_bytes(file.path()).expect("parse");
+        assert_eq!(bytes, keypair.to_bytes().to_vec());
+    }
 
-        let temp_file = NamedTempFile::new()?;
-        write(temp_file.path(), json)?;
+    #[test]
+    fn load_verified_keypair_succeeds_for_matching_pubkey() {
+        let keypair = Keypair::new();
+        let file = write_keypair_json(&keypair);
+        let loaded = load_verified_keypair(file.path(), &keypair.pubkey().to_string())
+            .expect("verify");
+        assert_eq!(loaded.pubkey(), keypair.pubkey());
+    }
 
-        // Read and verify the key
-        let read_key = read_keypair_from_json(temp_file.path())?;
-        let utf8_string = verify_and_encode_key(&read_key, &pubkey)?;
+    #[test]
+    fn load_verified_keypair_fails_for_mismatched_pubkey() {
+        let keypair = Keypair::new();
+        let file = write_keypair_json(&keypair);
+        let bogus = Keypair::new().pubkey().to_string();
+        assert!(load_verified_keypair(file.path(), &bogus).is_err());
+    }
 
-        assert!(!utf8_string.is_empty());
+    #[test]
+    fn bytes_scheme_round_trip_offline() {
+        // Simulate: keypair_bytes -> base64 -> (KMS) -> base64 -> bytes -> keypair
+        let keypair = Keypair::new();
+        let base64 = STANDARD.encode(keypair.to_bytes());
+        let bytes = STANDARD.decode(base64).expect("decode");
+        let recovered = Keypair::from_bytes(&bytes).expect("from_bytes");
+        assert_eq!(recovered.pubkey(), keypair.pubkey());
+    }
 
-        let key_id = "2d20909e-02f9-41b0-8fbc-2e4dc37b2915";
+    #[test]
+    fn serialize_base58_matches_to_base58_string() {
+        let keypair = Keypair::new();
+        let file = write_keypair_json(&keypair);
+        let bytes = read_keypair_bytes(file.path()).expect("parse");
+        let from_file = Keypair::from_bytes(&bytes).expect("from_bytes");
+        assert_eq!(from_file.to_base58_string(), keypair.to_base58_string());
+    }
 
-        let encrypted_kms_data = encrypt_and_store_in_kms(&utf8_string, Some(key_id)).await?;
-        // let encrypted_kms_data = String::from_utf8(encrypted_kms_data);
+    #[test]
+    fn base58_scheme_round_trip_offline() {
+        // Simulate: base58 -> base64 -> (KMS) -> base64 -> base58 -> keypair
+        let keypair = Keypair::new();
+        let base58 = keypair.to_base58_string();
+        let base64 = STANDARD.encode(base58.as_bytes());
+        let decoded_base58 =
+            String::from_utf8(STANDARD.decode(base64).expect("decode")).expect("utf8");
+        let recovered = Keypair::from_base58_string(&decoded_base58);
+        assert_eq!(recovered.pubkey(), keypair.pubkey());
+    }
 
-        let decrypted_bytes = decrypt_with_kms(encrypted_kms_data.as_str(), key_id).await?;
-        let base64_key = String::from_utf8(decrypted_bytes)?;
-        // let keypair_bytes = decode_from_base64(&base64_key)?;
-        let keypair_bytes = STANDARD.decode(base64_key)?;
-        let keypair = Keypair::from_bytes(&keypair_bytes)?;
-        println!("Decrypted public key: {}", keypair.pubkey());
-        println!("Decrypted private key: {:?}", keypair.to_base58_string());
+    #[ignore = "hits real AWS KMS; set KMS_TEST_KEY_ID and run with `cargo test -- --ignored`"]
+    #[tokio::test]
+    async fn kms_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let key_id = std::env::var("KMS_TEST_KEY_ID")
+            .map_err(|_| "set KMS_TEST_KEY_ID to a symmetric KMS key id you control")?;
 
+        let keypair = Keypair::new();
+        let file = write_keypair_json(&keypair);
+        let loaded = load_verified_keypair(file.path(), &keypair.pubkey().to_string())?;
+
+        let base64 = STANDARD.encode(loaded.to_bytes());
+        let encrypted = encrypt_and_store_in_kms(&base64, Some(&key_id)).await?;
+
+        let plaintext = decrypt_with_kms(&encrypted, &key_id).await?;
+        let base64_back = String::from_utf8(plaintext)?;
+        let bytes = STANDARD.decode(base64_back)?;
+        let recovered = Keypair::from_bytes(&bytes)?;
+        assert_eq!(recovered.pubkey(), keypair.pubkey());
         Ok(())
     }
 }
