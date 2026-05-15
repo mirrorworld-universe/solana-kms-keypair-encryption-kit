@@ -20,7 +20,7 @@ mod kms;
 ///   • bytes    keypair_bytes -> base64 -> KMS encrypt      (UInt8Array)
 ///   • base58   base58_string -> base64 -> KMS encrypt      (Phantom-style)
 #[derive(Parser, Debug)]
-#[command(name = "kms-encryption-kit", about, long_about, version)]
+#[command(name = "kek", about, long_about, version)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

@@ -3,6 +3,10 @@ name = "kms-encryption-kit"
 version = "0.2.0"
 edition = "2021"
 
+[[bin]]
+name = "kek"
+path = "src/main.rs"
+
 [dependencies]
 aws-config = { version = "1.5.10", features = ["behavior-version-latest"] }
 aws-sdk-kms = "1.50.0"
