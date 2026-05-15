@@ -86,6 +86,15 @@ enum Commands {
         /// KMS key ID used to encrypt.
         kms_key_id: String,
     },
+
+    /// Print a Solana keypair JSON file as a base58 private key string.
+    ///
+    /// Equivalent to `bs58.encode(Uint8Array.from(JSON.parse(file)))` — useful
+    /// for wallet imports that expect the Phantom-style format.
+    SerializeBase58 {
+        /// Path to the Solana id.json file.
+        path: PathBuf,
+    },
 }
 
 fn read_keypair_bytes<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -224,6 +233,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let message = String::from_utf8(STANDARD.decode(base64)?)?;
             println!("Decrypted message: {message}");
         }
+
+        Commands::SerializeBase58 { path } => {
+            let bytes = read_keypair_bytes(&path)?;
+            let keypair = Keypair::from_bytes(&bytes)?;
+            println!("{}", keypair.to_base58_string());
+        }
     }
 
     Ok(())
@@ -275,6 +290,15 @@ mod tests {
         let bytes = STANDARD.decode(base64).expect("decode");
         let recovered = Keypair::from_bytes(&bytes).expect("from_bytes");
         assert_eq!(recovered.pubkey(), keypair.pubkey());
+    }
+
+    #[test]
+    fn serialize_base58_matches_to_base58_string() {
+        let keypair = Keypair::new();
+        let file = write_keypair_json(&keypair);
+        let bytes = read_keypair_bytes(file.path()).expect("parse");
+        let from_file = Keypair::from_bytes(&bytes).expect("from_bytes");
+        assert_eq!(from_file.to_base58_string(), keypair.to_base58_string());
     }
 
     #[test]
