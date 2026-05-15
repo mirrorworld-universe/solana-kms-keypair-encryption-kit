@@ -1,2 +1,13 @@
 /target
-seed.mint.log
+
+# Sensitive: never commit raw keypair material or local logs
+*.log
+*.keypair.json
+id.json
+keypair*.json
+*.secret
+.env
+.env.*
+
+# OS junk
+.DS_Store
